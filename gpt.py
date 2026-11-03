@@ -1,3 +1,57 @@
+import math
+
+import numpy as np
+
+
+def softmax(x):
+    z = np.asarray(x, dtype=np.float64)
+    z = z - np.max(z, axis=-1, keepdims=True)
+    e = np.exp(z)
+    return e / np.sum(e, axis=-1, keepdims=True)
+
+
+def gelu(x):
+    # tanh version. this numpy build has no erf
+    x = np.asarray(x, dtype=np.float64)
+    u = math.sqrt(2.0 / math.pi) * (x + 0.044715 * x * x * x)
+    return 0.5 * x * (1.0 + np.tanh(u))
+
+
+def gelu_prime(x):
+    x = np.asarray(x, dtype=np.float64)
+    c = math.sqrt(2.0 / math.pi)
+    inner = x + 0.044715 * x * x * x
+    u = c * inner
+    t = np.tanh(u)
+    du = c * (1.0 + 3.0 * 0.044715 * x * x)
+    return 0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * du
+
+
+def layernorm(x, g, b, eps=1e-5):
+    x = np.asarray(x, dtype=np.float64)
+    mu = np.mean(x, axis=-1, keepdims=True)
+    xc = x - mu
+    var = np.mean(xc * xc, axis=-1, keepdims=True)
+    inv = 1.0 / np.sqrt(var + eps)
+    xn = xc * inv
+    y = xn * g + b
+    return y, (xn, inv)
+
+
+def layernorm_back(dy, cache, g):
+    xn, inv = cache
+    n = dy.shape[-1]
+    dg = np.sum((dy * xn).reshape(-1, n), axis=0)
+    db = np.sum(dy.reshape(-1, n), axis=0)
+    dxn = dy * g
+    dx = (1.0 / n) * inv * (
+        n * dxn
+        - np.sum(dxn, axis=-1, keepdims=True)
+        - xn * np.sum(dxn * xn, axis=-1, keepdims=True)
+    )
+    return dx, dg, db
+
+
 class Vocab:
     def __init__(self):
         self.itos = []
