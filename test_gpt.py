@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from gpt import Vocab, gelu, gelu_prime, layernorm, layernorm_back, softmax
+from gpt import GPT, Vocab, gelu, gelu_prime, layernorm, layernorm_back, softmax
 
 
 class TestVocab(unittest.TestCase):
@@ -186,6 +186,95 @@ class TestMath(unittest.TestCase):
             b[i] = old
             wb[i] = (plus - minus) / (2 * eps)
         self.assertTrue(np.allclose(db, wb, atol=1e-5))
+
+
+class TestForward(unittest.TestCase):
+    def _m(self, **kw):
+        base = dict(V=7, n_embd=8, n_head=2, n_layer=2, block=6, seed=1)
+        base.update(kw)
+        return GPT(**base)
+
+    def test_shape(self):
+        m = self._m()
+        idx = np.array([[1, 2, 3, 0], [4, 4, 1, 2]])
+        y = m.forward(idx)
+        self.assertEqual(y.shape, (2, 4, 7))
+        self.assertTrue(np.isfinite(y).all())
+
+    def test_same_seed_same_logits(self):
+        idx = np.array([[1, 2, 3]])
+        a = self._m(seed=3).forward(idx)
+        b = self._m(seed=3).forward(idx)
+        self.assertTrue(np.allclose(a, b))
+        c = self._m(seed=4)
+        self.assertFalse(np.allclose(self._m(seed=3).tok.w.v, c.tok.w.v))
+
+    def test_future_token_doesnt_leak(self):
+        m = self._m()
+        idx = np.array([[1, 2, 3, 4, 0]])
+        a = m.forward(idx)
+        bumped = idx.copy()
+        bumped[0, -1] = 6
+        b = m.forward(bumped)
+        self.assertTrue(np.allclose(a[0, :-1], b[0, :-1]))
+        self.assertGreater(np.max(np.abs(a[0, -1] - b[0, -1])), 1e-8)
+
+    def test_past_token_does_reach(self):
+        m = self._m()
+        idx = np.array([[1, 2, 3, 4]])
+        a = m.forward(idx)
+        bumped = idx.copy()
+        bumped[0, 0] = 6
+        b = m.forward(bumped)
+        self.assertGreater(np.max(np.abs(a[0, -1] - b[0, -1])), 1e-8)
+        self.assertGreater(np.max(np.abs(a[0, 0] - b[0, 0])), 1e-8)
+
+    def test_position_matters(self):
+        m = self._m()
+        y = m.forward(np.array([[3, 3, 3]]))
+        self.assertGreater(np.max(np.abs(y[0, 0] - y[0, 1])), 1e-8)
+
+    def test_one_token(self):
+        m = self._m()
+        y = m.forward(np.array([[2]]))
+        self.assertEqual(y.shape, (1, 1, 7))
+
+    def test_bad_shapes_and_ids(self):
+        m = self._m()
+        with self.assertRaises(ValueError):
+            m.forward(np.array([1, 2, 3]))
+        with self.assertRaises(ValueError):
+            m.forward(np.zeros((2, 0), dtype=np.int64))
+        with self.assertRaises(ValueError):
+            m.forward(np.ones((1, 7), dtype=np.int64))
+        with self.assertRaises(TypeError):
+            m.forward(np.array([[1.5, 2.0]]))
+        with self.assertRaises(ValueError):
+            m.forward(np.array([[7]]))
+        with self.assertRaises(ValueError):
+            m.forward(np.array([[-1]]))
+
+    def test_bad_config(self):
+        with self.assertRaises(ValueError):
+            GPT(V=0)
+        with self.assertRaises(ValueError):
+            GPT(V=4, n_embd=True)
+        with self.assertRaises(ValueError):
+            GPT(V=4, n_embd=6, n_head=4)
+        with self.assertRaises(ValueError):
+            GPT(V=4, n_layer=0)
+        with self.assertRaises(ValueError):
+            GPT(V=4, block=-2)
+
+    def test_param_list_covers_a_weight(self):
+        m = self._m()
+        ps = m.params()
+        self.assertIn(m.tok.w, ps)
+        self.assertIn(m.pos, ps)
+        self.assertIn(m.head.w, ps)
+        self.assertIn(m.blocks[0].attn.q.w, ps)
+        # no duplicates or adam would step the same tensor twice
+        self.assertEqual(len(ps), len({id(p) for p in ps}))
 
 
 if __name__ == "__main__":
