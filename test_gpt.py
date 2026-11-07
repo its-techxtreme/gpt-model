@@ -1,8 +1,9 @@
+import math
 import unittest
 
 import numpy as np
 
-from gpt import GPT, Vocab, gelu, gelu_prime, layernorm, layernorm_back, softmax
+from gpt import GPT, Vocab, cross_entropy, gelu, gelu_prime, layernorm, layernorm_back, softmax
 
 
 class TestVocab(unittest.TestCase):
@@ -275,6 +276,102 @@ class TestForward(unittest.TestCase):
         self.assertIn(m.blocks[0].attn.q.w, ps)
         # no duplicates or adam would step the same tensor twice
         self.assertEqual(len(ps), len({id(p) for p in ps}))
+
+
+class TestGrad(unittest.TestCase):
+    def test_cross_entropy_uniform(self):
+        logits = np.zeros((2, 4))
+        loss, d = cross_entropy(logits, np.array([1, 2]))
+        self.assertAlmostEqual(loss, math.log(4))
+        self.assertTrue(np.allclose(d.sum(-1), 0.0))
+        self.assertLess(d[0, 1], 0.0)
+        self.assertLess(d[1, 2], 0.0)
+
+    def test_cross_entropy_rejects_junk(self):
+        logits = np.zeros((2, 3))
+        with self.assertRaises(ValueError):
+            cross_entropy(logits, np.array([0]))
+        with self.assertRaises(ValueError):
+            cross_entropy(logits, np.array([0, 3]))
+        with self.assertRaises(TypeError):
+            cross_entropy(logits, np.array([0.0, 1.0]))
+        with self.assertRaises(ValueError):
+            cross_entropy(np.zeros((0, 3)), np.array([], dtype=np.int64))
+
+    def test_attention_is_zero_on_the_future(self):
+        m = GPT(V=6, n_embd=8, n_head=2, n_layer=1, block=5, seed=1)
+        m.forward(np.array([[1, 2, 3, 4]]))
+        probs = m.blocks[0].attn.saved[3]
+        T = probs.shape[-1]
+        future = np.triu(np.ones((T, T), dtype=bool), k=1)
+        self.assertTrue(np.all(probs[0, :, future] < 1e-8))
+        self.assertTrue(np.allclose(probs.sum(-1), 1.0))
+
+    def test_grads_match_a_nudge(self):
+        m = GPT(V=5, n_embd=4, n_head=2, n_layer=2, block=6, seed=2)
+        idx = np.array([[0, 1, 2, 1, 3]])
+        tgt = np.array([[1, 2, 1, 3, 0]])
+        m.zero_grad()
+        got = m.loss(idx, tgt)
+        self.assertTrue(math.isfinite(got))
+        self.assertTrue(np.allclose(m.pos.g[idx.shape[1]:], 0.0))
+        picks = [
+            m.tok.w,
+            m.pos,
+            m.head.w,
+            m.head.b,
+            m.blocks[0].attn.q.w,
+            m.blocks[0].attn.o.b,
+            m.blocks[1].mlp.fc.w,
+            m.blocks[1].mlp.proj.b,
+            m.blocks[0].ln1.g,
+            m.ln.b,
+        ]
+        saved = [(p, p.g.copy()) for p in picks]
+
+        def value():
+            logits = m.forward(idx)
+            loss, _ = cross_entropy(logits.reshape(-1, m.V), tgt.reshape(-1))
+            return loss
+
+        eps = 1e-5
+        rng = np.random.default_rng(0)
+        for p, g in saved:
+            flat_v = p.v.ravel()
+            flat_g = g.ravel()
+            choices = np.arange(flat_v.size)
+            if p is m.pos:
+                choices = np.arange(idx.shape[1] * m.n_embd)
+            for i in rng.choice(choices, size=3, replace=False):
+                old = flat_v[i]
+                flat_v[i] = old + eps
+                plus = value()
+                flat_v[i] = old - eps
+                minus = value()
+                flat_v[i] = old
+                want = (plus - minus) / (2 * eps)
+                self.assertAlmostEqual(float(flat_g[i]), float(want), delta=3e-4)
+
+    def test_grads_pile_up_until_cleared(self):
+        m = GPT(V=4, n_embd=4, n_head=2, n_layer=1, block=3, seed=0)
+        idx = np.array([[0, 1, 2]])
+        tgt = np.array([[1, 2, 0]])
+        m.zero_grad()
+        m.loss(idx, tgt)
+        g = m.head.b.g.copy()
+        m.loss(idx, tgt)
+        self.assertTrue(np.allclose(m.head.b.g, 2 * g))
+        m.zero_grad()
+        self.assertTrue(np.allclose(m.head.b.g, 0.0))
+        self.assertTrue(np.allclose(m.tok.w.g, 0.0))
+
+    def test_loss_rejects_a_bad_target(self):
+        m = GPT(V=4, n_embd=4, n_head=2, n_layer=1, block=3, seed=0)
+        idx = np.array([[0, 1]])
+        with self.assertRaises(ValueError):
+            m.loss(idx, np.array([[1, 2, 3]]))
+        with self.assertRaises(ValueError):
+            m.loss(idx, np.array([[1, 9]]))
 
 
 if __name__ == "__main__":

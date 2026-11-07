@@ -38,6 +38,31 @@ def layernorm(x, g, b, eps=1e-5):
     return y, (xn, inv)
 
 
+def cross_entropy(logits, targets):
+    logits = np.asarray(logits, dtype=np.float64)
+    targets = np.asarray(targets)
+    if logits.ndim != 2:
+        raise ValueError("logits should be (n, vocab)")
+    if targets.shape != (logits.shape[0],):
+        raise ValueError("targets should be one id per row")
+    if targets.size == 0:
+        raise ValueError("empty batch")
+    if targets.dtype.kind not in "iu":
+        raise TypeError("targets have to be ints")
+    if int(targets.min()) < 0 or int(targets.max()) >= logits.shape[1]:
+        raise ValueError("id out of range")
+    z = logits - np.max(logits, axis=-1, keepdims=True)
+    e = np.exp(z)
+    s = np.sum(e, axis=-1, keepdims=True)
+    logp = z - np.log(s)
+    n = targets.shape[0]
+    loss = -np.mean(logp[np.arange(n), targets])
+    d = e / s
+    d[np.arange(n), targets] -= 1.0
+    d /= n
+    return float(loss), d
+
+
 def layernorm_back(dy, cache, g):
     xn, inv = cache
     n = dy.shape[-1]
@@ -117,6 +142,14 @@ class Lin:
         self.x = x
         return x @ self.w.v + self.b.v
 
+    def backward(self, dy):
+        din = self.w.v.shape[0]
+        flat_x = self.x.reshape(-1, din)
+        flat_dy = dy.reshape(-1, dy.shape[-1])
+        self.w.g += flat_x.T @ flat_dy
+        self.b.g += np.sum(flat_dy, axis=0)
+        return dy @ self.w.v.T
+
 
 class Emb:
     def __init__(self, n, d, rng):
@@ -128,6 +161,9 @@ class Emb:
     def forward(self, idx):
         self.idx = idx
         return self.w.v[idx]
+
+    def backward(self, dy):
+        np.add.at(self.w.g, self.idx, dy)
 
 
 class LN:
@@ -141,6 +177,12 @@ class LN:
     def forward(self, x):
         y, self.cache = layernorm(x, self.g.v, self.b.v)
         return y
+
+    def backward(self, dy):
+        dx, dg, db = layernorm_back(dy, self.cache, self.g.v)
+        self.g.g += dg
+        self.b.g += db
+        return dx
 
 
 class Attn:
@@ -173,6 +215,31 @@ class Attn:
         out = (probs @ v).transpose(0, 2, 1, 3).reshape(B, T, C)
         return self.o.forward(out)
 
+    def backward(self, dy):
+        B, T, C = dy.shape
+        H = self.nh
+        d = C // H
+        q, k, v, probs, scale, mask = self.saved
+        dmerged = self.o.backward(dy)
+        dout = dmerged.reshape(B, T, H, d).transpose(0, 2, 1, 3)
+        dprobs = dout @ v.transpose(0, 1, 3, 2)
+        dv = probs.transpose(0, 1, 3, 2) @ dout
+        dot = np.sum(dprobs * probs, axis=-1, keepdims=True)
+        dscores = probs * (dprobs - dot)
+        # the -1e9 cells are constants, so no grad back into q/k from them
+        dscores = np.where(mask, 0.0, dscores)
+        dqk = dscores * scale
+        dq = dqk @ k
+        dk = dqk.transpose(0, 1, 3, 2) @ q
+
+        def merge(t):
+            return t.transpose(0, 2, 1, 3).reshape(B, T, C)
+
+        dx = self.q.backward(merge(dq))
+        dx = dx + self.k.backward(merge(dk))
+        dx = dx + self.v.backward(merge(dv))
+        return dx
+
 
 class MLP:
     def __init__(self, n, rng):
@@ -187,6 +254,10 @@ class MLP:
         self.h = h
         return self.proj.forward(gelu(h))
 
+    def backward(self, dy):
+        da = self.proj.backward(dy)
+        return self.fc.backward(da * gelu_prime(self.h))
+
 
 class Block:
     def __init__(self, n_embd, n_head, rng):
@@ -199,9 +270,13 @@ class Block:
         return self.ln1.params() + self.attn.params() + self.ln2.params() + self.mlp.params()
 
     def forward(self, x):
-        x = x + self.attn.forward(self.ln1.forward(x))
-        x = x + self.mlp.forward(self.ln2.forward(x))
-        return x
+        x2 = x + self.attn.forward(self.ln1.forward(x))
+        self.x2 = x2
+        return x2 + self.mlp.forward(self.ln2.forward(x2))
+
+    def backward(self, dy):
+        dx2 = dy + self.ln2.backward(self.mlp.backward(dy))
+        return dx2 + self.ln1.backward(self.attn.backward(dx2))
 
 
 class GPT:
@@ -250,3 +325,25 @@ class GPT:
             x = b.forward(x)
         x = self.ln.forward(x)
         return self.head.forward(x)
+
+    def zero_grad(self):
+        for p in self.params():
+            p.g.fill(0)
+
+    def backward(self, dlogits):
+        dx = self.head.backward(dlogits)
+        dx = self.ln.backward(dx)
+        for b in reversed(self.blocks):
+            dx = b.backward(dx)
+        self.tok.backward(dx)
+        self.pos.g[: self.T] += np.sum(dx, axis=0)
+
+    def loss(self, idx, targets):
+        logits = self.forward(idx)
+        B, T, V = logits.shape
+        targets = np.asarray(targets)
+        if targets.shape != (B, T):
+            raise ValueError("targets should match idx")
+        loss, d = cross_entropy(logits.reshape(B * T, V), targets.reshape(B * T))
+        self.backward(d.reshape(B, T, V))
+        return loss
