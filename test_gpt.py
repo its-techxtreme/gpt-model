@@ -3,7 +3,18 @@ import unittest
 
 import numpy as np
 
-from gpt import GPT, Vocab, cross_entropy, gelu, gelu_prime, layernorm, layernorm_back, softmax
+from gpt import (
+    GPT,
+    Vocab,
+    cross_entropy,
+    gelu,
+    gelu_prime,
+    layernorm,
+    layernorm_back,
+    softmax,
+    take_batch,
+    train,
+)
 
 
 class TestVocab(unittest.TestCase):
@@ -364,6 +375,70 @@ class TestGrad(unittest.TestCase):
         m.zero_grad()
         self.assertTrue(np.allclose(m.head.b.g, 0.0))
         self.assertTrue(np.allclose(m.tok.w.g, 0.0))
+
+class TestTrain(unittest.TestCase):
+    def test_batch_is_shifted(self):
+        data = np.arange(30)
+        rng = np.random.default_rng(0)
+        x, y = take_batch(data, 5, 4, rng)
+        self.assertEqual(x.shape, (4, 5))
+        self.assertTrue(np.array_equal(y[:, :-1], x[:, 1:]))
+        self.assertTrue(np.all(y[:, 0] == x[:, 0] + 1))
+
+    def test_batch_rejects_short_text(self):
+        rng = np.random.default_rng(0)
+        with self.assertRaises(ValueError):
+            take_batch(np.arange(4), 4, 2, rng)
+        with self.assertRaises(ValueError):
+            take_batch(np.arange(10), 4, 0, rng)
+        with self.assertRaises(ValueError):
+            take_batch(np.arange(10), 4, True, rng)
+        with self.assertRaises(ValueError):
+            take_batch(np.ones((2, 5), dtype=np.int64), 2, 1, rng)
+
+    def test_same_seed_same_losses(self):
+        ids = np.array([0, 1, 2, 0, 1, 2, 0, 1] * 4)
+
+        def run():
+            m = GPT(V=3, n_embd=8, n_head=2, n_layer=1, block=4, seed=0)
+            return train(m, ids, steps=3, lr=0.05, batch=4, seed=5)
+
+        a = run()
+        b = run()
+        self.assertEqual(len(a), 3)
+        for x, y in zip(a, b):
+            self.assertEqual(x, y)
+
+    def test_loss_drops_on_a_loop(self):
+        text = "abc" * 40
+        v = Vocab()
+        v.fit(text)
+        ids = np.array(v.encode(text), dtype=np.int64)
+        m = GPT(V=len(v), n_embd=16, n_head=4, n_layer=1, block=8, seed=0)
+        losses = train(m, ids, steps=50, lr=0.08, batch=8, seed=1)
+        self.assertTrue(all(math.isfinite(x) for x in losses))
+        self.assertLess(losses[-1], losses[0] * 0.55)
+        # it should actually prefer the next letter of the loop
+        ctx = np.array(v.encode("abcab"), dtype=np.int64)[None, :]
+        logits = m.forward(ctx)[0, -1]
+        probs = softmax(logits)
+        self.assertGreater(probs[v.stoi["c"]], probs[v.stoi["a"]])
+        self.assertGreater(probs[v.stoi["c"]], probs[v.stoi["b"]])
+
+    def test_bad_train_args(self):
+        m = GPT(V=3, n_embd=4, n_head=2, n_layer=1, block=4, seed=0)
+        ids = np.arange(12)
+        with self.assertRaises(ValueError):
+            train(m, ids, steps=0)
+        with self.assertRaises(ValueError):
+            train(m, ids, steps=True)
+        with self.assertRaises(ValueError):
+            train(m, ids, steps=2, lr=0)
+        with self.assertRaises(ValueError):
+            train(m, ids, steps=2, lr=-0.1)
+        with self.assertRaises(ValueError):
+            train(m, np.arange(3), steps=1)
+
 
     def test_loss_rejects_a_bad_target(self):
         m = GPT(V=4, n_embd=4, n_head=2, n_layer=1, block=3, seed=0)

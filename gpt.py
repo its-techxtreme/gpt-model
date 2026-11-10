@@ -347,3 +347,59 @@ class GPT:
         loss, d = cross_entropy(logits.reshape(B * T, V), targets.reshape(B * T))
         self.backward(d.reshape(B, T, V))
         return loss
+
+
+class Adam:
+    def __init__(self, params, lr=1e-3):
+        if isinstance(lr, bool) or not isinstance(lr, (int, float)) or lr <= 0:
+            raise ValueError("lr has to be > 0")
+        self.ps = list(params)
+        self.lr = float(lr)
+        self.t = 0
+        self.m = [np.zeros_like(p.v) for p in self.ps]
+        self.vv = [np.zeros_like(p.v) for p in self.ps]
+
+    def zero(self):
+        for p in self.ps:
+            p.g.fill(0)
+
+    def step(self):
+        self.t += 1
+        b1, b2, eps = 0.9, 0.999, 1e-8
+        for i, p in enumerate(self.ps):
+            g = p.g
+            self.m[i] = b1 * self.m[i] + (1.0 - b1) * g
+            self.vv[i] = b2 * self.vv[i] + (1.0 - b2) * (g * g)
+            mhat = self.m[i] / (1.0 - b1 ** self.t)
+            vhat = self.vv[i] / (1.0 - b2 ** self.t)
+            p.v -= self.lr * mhat / (np.sqrt(vhat) + eps)
+
+
+def take_batch(data, block, batch, rng):
+    data = np.asarray(data, dtype=np.int64)
+    if data.ndim != 1:
+        raise ValueError("data should be a flat list of ids")
+    if isinstance(batch, bool) or not isinstance(batch, int) or batch < 1:
+        raise ValueError("batch has to be an int >= 1")
+    if isinstance(block, bool) or not isinstance(block, int) or block < 1:
+        raise ValueError("block has to be an int >= 1")
+    if len(data) < block + 1:
+        raise ValueError("text is shorter than the block")
+    ix = rng.integers(0, len(data) - block, size=batch)
+    x = np.stack([data[i:i + block] for i in ix])
+    y = np.stack([data[i + 1:i + 1 + block] for i in ix])
+    return x, y
+
+
+def train(model, data, steps, lr=1e-2, batch=8, seed=0):
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
+        raise ValueError("steps has to be an int >= 1")
+    rng = np.random.default_rng(seed)
+    opt = Adam(model.params(), lr=lr)
+    losses = []
+    for _ in range(steps):
+        opt.zero()
+        x, y = take_batch(data, model.block, batch, rng)
+        losses.append(model.loss(x, y))
+        opt.step()
+    return losses
