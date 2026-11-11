@@ -78,6 +78,11 @@ class TestVocab(unittest.TestCase):
         with self.assertRaises(ValueError):
             v.decode([-1])
 
+    def test_numpy_ids(self):
+        v = Vocab()
+        v.fit("ab")
+        self.assertEqual(v.decode(np.array([1, 0, 1])), "bab")
+
     def test_refit_drops_old_chars(self):
         v = Vocab()
         v.fit("abc")
@@ -438,6 +443,66 @@ class TestTrain(unittest.TestCase):
             train(m, ids, steps=2, lr=-0.1)
         with self.assertRaises(ValueError):
             train(m, np.arange(3), steps=1)
+
+    def test_sample_stays_on_the_loop(self):
+        text = "abc" * 50
+        v = Vocab()
+        v.fit(text)
+        ids = np.array(v.encode(text), dtype=np.int64)
+        m = GPT(V=len(v), n_embd=16, n_head=4, n_layer=1, block=8, seed=0)
+        train(m, ids, steps=80, lr=0.08, batch=8, seed=1)
+        out = m.generate(np.array(v.encode("ab")), n=15, temp=0.4, seed=2)
+        s = v.decode(out)
+        self.assertTrue(s.startswith("ab"))
+        good = sum(c == "abc"[i % 3] for i, c in enumerate(s))
+        self.assertGreaterEqual(good, 12)
+
+    def test_seed_and_temp(self):
+        m = GPT(V=6, n_embd=8, n_head=2, n_layer=1, block=4, seed=0)
+        prompt = np.array([1, 2])
+        a = m.generate(prompt, 8, seed=3)
+        b = m.generate(prompt, 8, seed=3)
+        self.assertTrue(np.array_equal(a, b))
+        c = m.generate(prompt, 8, seed=4)
+        self.assertFalse(np.array_equal(a, c))
+        self.assertEqual(int(a[0]), 1)
+        self.assertTrue(np.all((a >= 0) & (a < 6)))
+
+        # tiny init is almost flat, so park a bias on one id
+        m.head.b.v[:] = 0
+        m.head.b.v[2] = 3.0
+        logits = m.forward(prompt[None, :])[0, -1]
+        best = int(np.argmax(logits))
+        self.assertEqual(best, 2)
+        cold = hot = 0
+        for s in range(24):
+            if int(m.generate(prompt, 1, temp=0.05, seed=s)[-1]) == best:
+                cold += 1
+            if int(m.generate(prompt, 1, temp=8.0, seed=s)[-1]) == best:
+                hot += 1
+        self.assertGreater(cold, 18)
+        self.assertGreater(cold, hot)
+
+    def test_long_prompt_is_cropped(self):
+        m = GPT(V=5, n_embd=4, n_head=2, n_layer=1, block=4, seed=1)
+        prompt = np.arange(9) % 5
+        out = m.generate(prompt, n=2, seed=1)
+        self.assertEqual(len(out), 11)
+        self.assertTrue(np.array_equal(out[:9], prompt))
+
+    def test_bad_generate(self):
+        m = GPT(V=4, n_embd=4, n_head=2, n_layer=1, block=4, seed=0)
+        with self.assertRaises(ValueError):
+            m.generate(np.array([0]), n=-1)
+        with self.assertRaises(ValueError):
+            m.generate(np.array([0]), n=True)
+        with self.assertRaises(ValueError):
+            m.generate(np.array([0]), n=1, temp=0)
+        with self.assertRaises(ValueError):
+            m.generate(np.array([], dtype=np.int64), n=1)
+        with self.assertRaises(ValueError):
+            m.generate(np.array([9]), n=1)
+        self.assertTrue(np.array_equal(m.generate(np.array([1, 2]), 0, seed=1), [1, 2]))
 
 
     def test_loss_rejects_a_bad_target(self):

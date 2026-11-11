@@ -108,8 +108,11 @@ class Vocab:
         n = len(self.itos)
         for i in ids:
             # bool is an int and we dont want True sneaking in as id 1
-            if isinstance(i, bool) or not isinstance(i, int):
+            if isinstance(i, (bool, np.bool_)):
                 raise TypeError("ids have to be ints")
+            if not isinstance(i, (int, np.integer)):
+                raise TypeError("ids have to be ints")
+            i = int(i)
             if i < 0 or i >= n:
                 raise ValueError("id out of range")
             out.append(self.itos[i])
@@ -347,6 +350,31 @@ class GPT:
         loss, d = cross_entropy(logits.reshape(B * T, V), targets.reshape(B * T))
         self.backward(d.reshape(B, T, V))
         return loss
+
+    def generate(self, idx, n, temp=1.0, seed=None):
+        if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+            raise ValueError("n has to be an int >= 0")
+        if isinstance(temp, bool) or not isinstance(temp, (int, float)) or temp <= 0:
+            raise ValueError("temp has to be > 0")
+        idx = np.asarray(idx, dtype=np.int64)
+        if idx.ndim == 1:
+            idx = idx[None, :]
+        if idx.ndim != 2 or idx.shape[0] != 1:
+            raise ValueError("generate one row at a time")
+        if idx.shape[1] < 1:
+            raise ValueError("need a prompt")
+        if int(idx.min()) < 0 or int(idx.max()) >= self.V:
+            raise ValueError("id out of range")
+        rng = np.random.default_rng(seed)
+        for _ in range(n):
+            ctx = idx[:, -self.block:]
+            logits = self.forward(ctx)[0, -1] / float(temp)
+            p = softmax(logits)
+            p = np.maximum(p, 0.0)
+            p = p / np.sum(p)
+            nxt = int(rng.choice(self.V, p=p))
+            idx = np.concatenate([idx, np.array([[nxt]], dtype=np.int64)], axis=1)
+        return idx[0]
 
 
 class Adam:
