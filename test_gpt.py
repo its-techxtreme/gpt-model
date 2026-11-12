@@ -514,5 +514,64 @@ class TestTrain(unittest.TestCase):
             m.loss(idx, np.array([[1, 9]]))
 
 
+class TestMain(unittest.TestCase):
+    def test_cli_sample(self):
+        import contextlib
+        import io
+        import os
+        import tempfile
+
+        from main import main
+
+        text = "the rain and the bus. " * 20
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "t.txt")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                main([
+                    path,
+                    "--steps", "4",
+                    "--block", "8",
+                    "--embd", "8",
+                    "--heads", "2",
+                    "--layers", "1",
+                    "--batch", "4",
+                    "--chars", "10",
+                    "--seed", "1",
+                    "--prompt", "the",
+                    "--next", "the ",
+                ])
+        lines = buf.getvalue().splitlines()
+        self.assertTrue(lines[0].startswith("trained on"))
+        self.assertIn("vocab", lines[0])
+        self.assertTrue(lines[1].startswith("loss"))
+        self.assertEqual(lines[2], "next:")
+        self.assertGreaterEqual(len(lines), 8)
+        self.assertTrue(lines[-1].startswith("the"))
+        self.assertEqual(len(lines[-1]), len("the") + 10)
+
+    def test_cli_empty_and_short(self):
+        import os
+        import tempfile
+
+        from main import main
+
+        with tempfile.TemporaryDirectory() as d:
+            empty = os.path.join(d, "e.txt")
+            with open(empty, "w", encoding="utf-8") as f:
+                f.write("")
+            with self.assertRaises(SystemExit):
+                main([empty, "--steps", "1"])
+            short = os.path.join(d, "s.txt")
+            with open(short, "w", encoding="utf-8") as f:
+                f.write("hi")
+            with self.assertRaises(SystemExit):
+                main([short, "--steps", "1", "--block", "8"])
+            with self.assertRaises(SystemExit):
+                main([short, "--steps", "1", "--block", "1", "--next", "z"])
+
+
 if __name__ == "__main__":
     unittest.main()

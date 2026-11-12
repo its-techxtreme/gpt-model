@@ -1,0 +1,25 @@
+The lab ran late again and the rain started before I left. I still got a seat by the window on the bus.
+
+The bus was late and the rain kept going. I missed the first bus and waited under the library awning. The library was closed so I stood there with the notes.
+
+Maya had the notes from the morning lecture. I copied the notes on the bus and the writing was a mess. The lecture was on language models and the example was a tiny model that guesses the next letter.
+
+I left the notes in the lab once and had to go back. The lab door was locked and the rain had stopped. I got the notes the next morning from Maya.
+
+The bus home was full. I stood the whole way and read the notes again. The notes made more sense the second time and the rain stayed on the windows.
+
+A tiny model only sees a few letters back. It does not know the lab or the bus. It only knows which letter tended to come next in the notes.
+
+If the notes say the rain a lot, the model starts to write the rain. If the notes say the bus a lot, the model starts to write the bus. That is the whole trick.
+
+Maya said the model is not magic. It is a stack of small multiplications and a mask so a letter cannot peek ahead. I wrote that down before the bus turned.
+
+The lecture had a picture of the mask. Future letters were greyed out. The current letter could see the rain and the bus and the notes, but not the words that had not happened yet.
+
+I tried a short loop first. abc abc abc. The loss fell and the model kept writing abc. That was the first time it felt like it was learning and not just printing noise.
+
+Then I pointed it at these notes. The loss fell slower. The samples had the and the rain and sometimes maya, and then they fell apart. Maya said that is normal when the file is small.
+
+The lab closes at nine. The rain does not care. The bus does not care. The model does not care either. It just counts, in a softer way than an n gram, which letter should come next.
+
+I will train it again in the morning if the library is open. Maya has the cleaner copy of the notes. I have this one, with the rain on it.
