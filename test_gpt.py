@@ -6,11 +6,14 @@ import numpy as np
 from gpt import (
     GPT,
     Vocab,
+    clip_grads,
     cross_entropy,
     gelu,
     gelu_prime,
+    hold_out,
     layernorm,
     layernorm_back,
+    perplexity,
     softmax,
     take_batch,
     train,
@@ -503,6 +506,58 @@ class TestTrain(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.generate(np.array([9]), n=1)
         self.assertTrue(np.array_equal(m.generate(np.array([1, 2]), 0, seed=1), [1, 2]))
+        with self.assertRaises(ValueError):
+            m.generate(np.array([0]), n=1, topk=0)
+        with self.assertRaises(ValueError):
+            m.generate(np.array([0]), n=1, topk=True)
+
+    def test_topk_locks_the_best_letter(self):
+        m = GPT(V=6, n_embd=8, n_head=2, n_layer=1, block=4, seed=0)
+        prompt = np.array([1, 2])
+        m.head.b.v[:] = 0
+        m.head.b.v[4] = 2.0
+        best = int(np.argmax(m.forward(prompt[None, :])[0, -1]))
+        self.assertEqual(best, 4)
+        for s in range(12):
+            # high temp would wander without the cap
+            out = m.generate(prompt, 1, temp=5.0, seed=s, topk=1)
+            self.assertEqual(int(out[-1]), best)
+
+    def test_clip_shrinks_a_huge_grad(self):
+        m = GPT(V=4, n_embd=4, n_head=2, n_layer=1, block=3, seed=0)
+        m.zero_grad()
+        m.tok.w.g[0, 0] = 50
+        m.head.b.g[1] = 50
+        norm = clip_grads(m, 1.0)
+        self.assertGreater(norm, 1.0)
+        total = 0.0
+        for p in m.params():
+            total += float(np.sum(p.g * p.g))
+        self.assertAlmostEqual(math.sqrt(total), 1.0, places=5)
+        with self.assertRaises(ValueError):
+            clip_grads(m, 0)
+        with self.assertRaises(ValueError):
+            clip_grads(m, True)
+
+    def test_holdout_and_perplexity(self):
+        ids = np.tile(np.array([0, 1, 2]), 40)
+        train_ids, held = hold_out(ids, block=8, frac=0.2)
+        self.assertIsNotNone(held)
+        self.assertEqual(len(train_ids) + len(held), len(ids))
+        self.assertGreaterEqual(len(held), 9)
+        short, none = hold_out(np.arange(10), block=4)
+        self.assertIsNone(none)
+        self.assertEqual(len(short), 10)
+        with self.assertRaises(ValueError):
+            hold_out(ids, 4, frac=0)
+        m = GPT(V=3, n_embd=8, n_head=2, n_layer=1, block=8, seed=0)
+        before = perplexity(m, ids)
+        train(m, ids, steps=40, lr=0.08, batch=8, seed=1)
+        after = perplexity(m, ids)
+        self.assertGreater(before, 2.0)
+        self.assertLess(after, before * 0.7)
+        with self.assertRaises(ValueError):
+            perplexity(m, np.array([1]))
 
 
     def test_loss_rejects_a_bad_target(self):
@@ -546,9 +601,10 @@ class TestMain(unittest.TestCase):
         lines = buf.getvalue().splitlines()
         self.assertTrue(lines[0].startswith("trained on"))
         self.assertIn("vocab", lines[0])
-        self.assertTrue(lines[1].startswith("loss"))
-        self.assertEqual(lines[2], "next:")
-        self.assertGreaterEqual(len(lines), 8)
+        self.assertTrue(any(line.startswith("loss") for line in lines))
+        self.assertTrue(any(line.startswith("perplexity") for line in lines))
+        self.assertTrue(any(line.startswith("held-out") for line in lines))
+        self.assertIn("next:", lines)
         self.assertTrue(lines[-1].startswith("the"))
         self.assertEqual(len(lines[-1]), len("the") + 10)
 

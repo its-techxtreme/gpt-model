@@ -341,21 +341,28 @@ class GPT:
         self.tok.backward(dx)
         self.pos.g[: self.T] += np.sum(dx, axis=0)
 
-    def loss(self, idx, targets):
+    def nll(self, idx, targets):
+        # forward only. loss() is what writes the gradients
         logits = self.forward(idx)
         B, T, V = logits.shape
         targets = np.asarray(targets)
         if targets.shape != (B, T):
             raise ValueError("targets should match idx")
         loss, d = cross_entropy(logits.reshape(B * T, V), targets.reshape(B * T))
-        self.backward(d.reshape(B, T, V))
+        return loss, d.reshape(B, T, V)
+
+    def loss(self, idx, targets):
+        loss, d = self.nll(idx, targets)
+        self.backward(d)
         return loss
 
-    def generate(self, idx, n, temp=1.0, seed=None):
+    def generate(self, idx, n, temp=1.0, seed=None, topk=None):
         if isinstance(n, bool) or not isinstance(n, int) or n < 0:
             raise ValueError("n has to be an int >= 0")
         if isinstance(temp, bool) or not isinstance(temp, (int, float)) or temp <= 0:
             raise ValueError("temp has to be > 0")
+        if topk is not None and (isinstance(topk, bool) or not isinstance(topk, int) or topk < 1):
+            raise ValueError("topk has to be an int >= 1")
         idx = np.asarray(idx, dtype=np.int64)
         if idx.ndim == 1:
             idx = idx[None, :]
@@ -370,8 +377,17 @@ class GPT:
             ctx = idx[:, -self.block:]
             logits = self.forward(ctx)[0, -1] / float(temp)
             p = softmax(logits)
+            if topk is not None and topk < p.shape[0]:
+                keep = np.argpartition(p, -topk)[-topk:]
+                cut = np.full_like(p, 0.0)
+                cut[keep] = p[keep]
+                p = cut
             p = np.maximum(p, 0.0)
-            p = p / np.sum(p)
+            s = np.sum(p)
+            if s <= 0:
+                p = np.ones_like(p) / p.shape[0]
+            else:
+                p = p / s
             nxt = int(rng.choice(self.V, p=p))
             idx = np.concatenate([idx, np.array([[nxt]], dtype=np.int64)], axis=1)
         return idx[0]
@@ -419,7 +435,56 @@ def take_batch(data, block, batch, rng):
     return x, y
 
 
-def train(model, data, steps, lr=1e-2, batch=8, seed=0):
+def clip_grads(model, max_norm):
+    if isinstance(max_norm, bool) or not isinstance(max_norm, (int, float)) or max_norm <= 0:
+        raise ValueError("max_norm has to be > 0")
+    total = 0.0
+    ps = model.params()
+    for p in ps:
+        total += float(np.sum(p.g * p.g))
+    norm = math.sqrt(total)
+    if norm > max_norm:
+        scale = max_norm / (norm + 1e-12)
+        for p in ps:
+            p.g *= scale
+    return norm
+
+
+def hold_out(ids, block, frac=0.15):
+    # short files stay in one piece. a split that cannot fill a window is useless
+    ids = np.asarray(ids, dtype=np.int64)
+    if not isinstance(frac, (int, float)) or isinstance(frac, bool) or frac <= 0 or frac >= 1:
+        raise ValueError("frac has to be between 0 and 1")
+    if len(ids) < block * 4:
+        return ids, None
+    cut = int(len(ids) * (1.0 - frac))
+    cut = max(cut, block + 1)
+    if len(ids) - cut < block + 1:
+        return ids, None
+    return ids[:cut], ids[cut:]
+
+
+def perplexity(model, data):
+    data = np.asarray(data, dtype=np.int64)
+    if data.ndim != 1 or len(data) < 2:
+        raise ValueError("need at least two tokens")
+    block = model.block
+    nll_sum = 0.0
+    ntok = 0
+    i = 0
+    while i + 1 < len(data):
+        j = min(i + block, len(data) - 1)
+        x = data[i:j][None, :]
+        y = data[i + 1:j + 1][None, :]
+        loss, _ = model.nll(x, y)
+        n = int(y.size)
+        nll_sum += loss * n
+        ntok += n
+        i += block
+    return math.exp(nll_sum / ntok)
+
+
+def train(model, data, steps, lr=1e-2, batch=8, seed=0, clip=None):
     if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
         raise ValueError("steps has to be an int >= 1")
     rng = np.random.default_rng(seed)
@@ -429,5 +494,7 @@ def train(model, data, steps, lr=1e-2, batch=8, seed=0):
         opt.zero()
         x, y = take_batch(data, model.block, batch, rng)
         losses.append(model.loss(x, y))
+        if clip is not None:
+            clip_grads(model, clip)
         opt.step()
     return losses

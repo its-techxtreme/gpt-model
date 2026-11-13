@@ -4,7 +4,7 @@ import argparse
 
 import numpy as np
 
-from gpt import GPT, Vocab, softmax, train
+from gpt import GPT, Vocab, hold_out, perplexity, softmax, train
 
 
 def main(argv=None):
@@ -19,6 +19,7 @@ def main(argv=None):
     p.add_argument("--batch", type=int, default=16)
     p.add_argument("--chars", type=int, default=160)
     p.add_argument("--temp", type=float, default=0.8)
+    p.add_argument("--topk", type=int, default=8, help="only sample from this many likely characters. 0 keeps the full vocab")
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--prompt", default="")
     p.add_argument("--next", help="print the likely next characters after this text")
@@ -47,6 +48,10 @@ def main(argv=None):
     except ValueError as e:
         raise SystemExit(str(e))
 
+    if args.topk < 0:
+        raise SystemExit("topk has to be >= 0")
+    topk = None if args.topk == 0 else args.topk
+
     seed = args.seed
     m = GPT(
         nchars,
@@ -56,9 +61,18 @@ def main(argv=None):
         block=args.block,
         seed=0 if seed is None else seed,
     )
-    losses = train(m, ids, steps=args.steps, lr=args.lr, batch=args.batch, seed=0 if seed is None else seed)
-    print("trained on %d chars vocab %d" % (len(ids), nchars))
+    train_ids, held = hold_out(ids, args.block)
+    losses = train(
+        m, train_ids, steps=args.steps, lr=args.lr, batch=args.batch,
+        seed=0 if seed is None else seed, clip=1.0,
+    )
+    print("trained on %d chars vocab %d" % (len(train_ids), nchars))
+    if held is not None:
+        print("held out %d chars" % len(held))
     print("loss %.3f -> %.3f" % (losses[0], losses[-1]))
+    print("perplexity %.2f" % perplexity(m, train_ids))
+    if held is not None:
+        print("held-out %.2f" % perplexity(m, held))
 
     if args.next is not None:
         ctx = np.array(v.encode(args.next), dtype=np.int64)
@@ -72,7 +86,7 @@ def main(argv=None):
     start = np.array(v.encode(prompt), dtype=np.int64)
     if start.size == 0:
         start = ids[:1]
-    out = m.generate(start, args.chars, temp=args.temp, seed=seed)
+    out = m.generate(start, args.chars, temp=args.temp, seed=seed, topk=topk)
     print(v.decode(out))
 
 
